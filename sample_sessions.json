@@ -1,0 +1,12 @@
+{
+  "S101": {
+    "name": "Blockchain Fundamentals",
+    "time": "09:00",
+    "attendee_ids": ["A001", "A002"]
+  },
+  "S102": {
+    "name": "Digital Payment Security",
+    "time": "14:00",
+    "attendee_ids": ["A002", "A003"]
+  }
+}

@@ -95,18 +95,24 @@ class Wallet:
         path.write_bytes(private_key.save_pkcs1())
         return path
 
+    def load_attendee_wallet(self, attendee_id: str, path: str | Path) -> None:
+        private_key = rsa.PrivateKey.load_pkcs1(Path(path).read_bytes())
+        self._private_keys[attendee_id] = private_key
+
 
 class Blockchain:
     TARGET_BLOCK_TIME = 10.0
     ADJUSTMENT_INTERVAL = 10
     MAX_DIFFICULTY = 6
 
-    def __init__(self, initial_difficulty: int = 2, miner_reward: int = 10) -> None:
+    def __init__(self, initial_difficulty: int = 2, miner_reward: int = 10, session_rosters: dict[str, list[str]] | None = None) -> None:
         if initial_difficulty < 1:
             raise ValueError("Initial difficulty must be at least 1")
         self.miner_reward = miner_reward
+        self.session_rosters = session_rosters or {}
         self.pending_transactions: list[dict[str, Any]] = []
         self.difficulty_history: list[dict[str, Any]] = []
+        self.last_mining_report: dict[str, Any] | None = None
         self.next_difficulty = initial_difficulty
         self.chain: list[Block] = [self._create_genesis_block(initial_difficulty)]
 
@@ -192,6 +198,10 @@ class Blockchain:
     def create_attendance(self, wallet: Wallet, attendee_id: str, session_id: str) -> dict[str, Any]:
         if self._registered_attendee(attendee_id) is None:
             raise ValueError("Attendee must be registered on-chain before attending")
+        if self.session_rosters and session_id not in self.session_rosters:
+            raise ValueError("Check-in failed: session is not in the conference schedule")
+        if self.session_rosters and attendee_id not in self.session_rosters[session_id]:
+            raise ValueError("Check-in failed: attendee is not on the attendee list for this session")
         records = self._attendance_records() + [transaction for transaction in self.pending_transactions if transaction.get("type") == "attendance"]
         if any(record.get("attendee_id") == attendee_id and record.get("session_id") == session_id for record in records):
             raise ValueError("Duplicate attendance is not allowed")
@@ -222,27 +232,61 @@ class Blockchain:
         except (ValueError, IndexError, rsa.VerificationError):
             return False
 
-    def mine_pending_transactions(self, miner_id: str = "miner") -> Block:
-        valid_transactions: list[dict[str, Any]] = []
+    def validate_pending_transactions(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Classify pending transactions before a miner packages a block."""
+        valid: list[dict[str, Any]] = []
+        rejected: list[dict[str, Any]] = []
+        seen_attendance = {(record.get("attendee_id"), record.get("session_id")) for record in self._attendance_records()}
         for transaction in self.pending_transactions:
-            if transaction.get("type") == "registration" or (transaction.get("type") == "attendance" and self.verify_attendance(transaction)):
-                valid_transactions.append(transaction)
-        valid_transactions.append({"type": "reward", "miner_id": miner_id, "amount": self.miner_reward})
-        block = Block(len(self.chain), utc_timestamp(), valid_transactions, self.latest_block.hash, 0, self.next_difficulty)
+            if transaction.get("type") == "registration":
+                valid.append(transaction)
+                continue
+            if transaction.get("type") != "attendance":
+                rejected.append({"transaction": transaction, "reason": "unsupported transaction type"})
+                continue
+            attendee_id = transaction.get("attendee_id")
+            session_id = transaction.get("session_id")
+            attendance_key = (attendee_id, session_id)
+            if self._registered_attendee(attendee_id or "") is None:
+                rejected.append({"transaction": transaction, "reason": "attendee is not registered"})
+            elif not self.verify_attendance(transaction):
+                rejected.append({"transaction": transaction, "reason": "invalid digital signature"})
+            elif attendance_key in seen_attendance:
+                rejected.append({"transaction": transaction, "reason": "duplicate attendance record"})
+            else:
+                valid.append(transaction)
+                seen_attendance.add(attendance_key)
+        return valid, rejected
+
+    def mine_pending_transactions(self, miner_id: str = "miner") -> Block:
+        valid_transactions, rejected_transactions = self.validate_pending_transactions()
+        reward_transaction = {"type": "reward", "miner_id": miner_id, "amount": self.miner_reward}
+        block_transactions = [*valid_transactions, reward_transaction]
+        block = Block(len(self.chain), utc_timestamp(), block_transactions, self.latest_block.hash, 0, self.next_difficulty)
         started = time.perf_counter()
         attempts = block.mine()
         elapsed = time.perf_counter() - started
         self.chain.append(block)
-        self.pending_transactions = [transaction for transaction in self.pending_transactions if transaction not in valid_transactions]
+        self.pending_transactions = []
+        mining_log = {"block": block.index, "difficulty": block.difficulty, "attempts": attempts, "seconds": elapsed}
+        self.difficulty_history.append(mining_log)
+        self.last_mining_report = {
+            "block_index": block.index,
+            "accepted_transactions": len(valid_transactions),
+            "rejected_transactions": rejected_transactions,
+            "mining_seconds": elapsed,
+            "attempts": attempts,
+            "difficulty": block.difficulty,
+            "reward": reward_transaction,
+        }
         self._adjust_difficulty()
-        self.difficulty_history.append({"block": block.index, "difficulty": block.difficulty, "attempts": attempts, "seconds": elapsed})
         return block
 
     def _adjust_difficulty(self) -> None:
         if len(self.chain) <= 1 or (len(self.chain) - 1) % self.ADJUSTMENT_INTERVAL != 0:
             return
         end_block = self.latest_block
-        start_block = self.chain[-self.ADJUSTMENT_INTERVAL]
+        start_block = self.chain[-(self.ADJUSTMENT_INTERVAL + 1)]
         elapsed = datetime.fromisoformat(end_block.timestamp).timestamp() - datetime.fromisoformat(start_block.timestamp).timestamp()
         expected = self.TARGET_BLOCK_TIME * self.ADJUSTMENT_INTERVAL
         old_difficulty = self.next_difficulty
@@ -253,7 +297,20 @@ class Blockchain:
         else:
             new_difficulty = old_difficulty
         self.next_difficulty = new_difficulty
-        self.difficulty_history.append({"adjustment_at_block": end_block.index, "old": old_difficulty, "new": new_difficulty, "elapsed": elapsed})
+        direction = "increased" if new_difficulty > old_difficulty else "decreased" if new_difficulty < old_difficulty else "unchanged"
+        self.difficulty_history.append(
+            {
+                "adjustment_at_block": end_block.index,
+                "blocks_measured": self.ADJUSTMENT_INTERVAL,
+                "old": old_difficulty,
+                "new": new_difficulty,
+                "direction": direction,
+                "elapsed_seconds": elapsed,
+                "expected_seconds": expected,
+            }
+        )
+        if self.last_mining_report is not None:
+            self.last_mining_report["difficulty_adjustment"] = self.difficulty_history[-1]
 
     def validate(self) -> tuple[bool, str]:
         for index, block in enumerate(self.chain):
@@ -280,6 +337,32 @@ class Blockchain:
         registered = {transaction["attendee_id"] for block in self.chain for transaction in block.transactions if transaction.get("type") == "registration"}
         return sorted(registered - set(self.attendees_in_session(session_id)))
 
+    def session_roster(self, session_id: str) -> list[str]:
+        if session_id not in self.session_rosters:
+            raise ValueError("Unknown conference session")
+        return list(self.session_rosters[session_id])
+
+    def session_attendance_status(self, session_id: str) -> list[dict[str, str]]:
+        """Return every approved attendee with attended/not attended status."""
+        attended = set(self.attendees_in_session(session_id))
+        return [
+            {"attendee_id": attendee_id, "status": "attended" if attendee_id in attended else "not attended"}
+            for attendee_id in self.session_roster(session_id)
+        ]
+
+    def attendee_session_status(self, attendee_id: str) -> dict[str, Any]:
+        registration_status = self.registration_status(attendee_id)
+        sessions = {
+            session_id: next(
+                item["status"]
+                for item in self.session_attendance_status(session_id)
+                if item["attendee_id"] == attendee_id
+            )
+            for session_id in self.session_rosters
+            if attendee_id in self.session_rosters[session_id]
+        }
+        return {"attendee_id": attendee_id, "registration_status": registration_status, "sessions": sessions}
+
     def registration_status(self, attendee_id: str) -> str:
         return "registered" if self._registered_attendee(attendee_id) else "not registered"
 
@@ -305,6 +388,12 @@ class Blockchain:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(self.list_attendees(), indent=2), encoding="utf-8")
 
+    def save_session_status(self, path: str | Path = "session_status.json") -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        status = {session_id: self.session_attendance_status(session_id) for session_id in self.session_rosters}
+        path.write_text(json.dumps(status, indent=2), encoding="utf-8")
+
     def attendance_statistics(self) -> dict[str, Any]:
         records = self._attendance_records()
         sessions = {record["session_id"] for record in records}
@@ -318,14 +407,16 @@ class Blockchain:
         path.write_text(json.dumps([asdict(block) for block in self.chain], indent=2), encoding="utf-8")
 
     @classmethod
-    def load(cls, path: str | Path) -> "Blockchain":
+    def load(cls, path: str | Path, session_rosters: dict[str, list[str]] | None = None) -> "Blockchain":
         blocks = json.loads(Path(path).read_text(encoding="utf-8"))
         if not blocks:
             raise ValueError("Blockchain file is empty")
         instance = cls.__new__(cls)
         instance.miner_reward = 10
+        instance.session_rosters = session_rosters or {}
         instance.pending_transactions = []
         instance.difficulty_history = []
+        instance.last_mining_report = None
         instance.chain = [Block(**block) for block in blocks]
         instance.next_difficulty = instance.latest_block.difficulty
         valid, reason = instance.validate()
@@ -383,8 +474,14 @@ class MinerActor:
         invalid = sum(transaction.get("type") == "attendance" and not self.blockchain.verify_attendance(transaction) for transaction in self.blockchain.pending_transactions)
         return {"valid_attendance": valid, "invalid_attendance": invalid}
 
+    def pending_validation(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        return self.blockchain.validate_pending_transactions()
+
     def mine(self) -> Block:
         return self.blockchain.mine_pending_transactions(self.miner_id)
+
+    def mining_report(self) -> dict[str, Any] | None:
+        return self.blockchain.last_mining_report
 
     def validate_chain(self) -> tuple[bool, str]:
         return self.blockchain.validate()
@@ -410,6 +507,15 @@ class OrganizerActor:
 
     def participants_not_in_session(self, session_id: str) -> list[str]:
         return self.blockchain.registered_not_in_session(session_id)
+
+    def session_roster(self, session_id: str) -> list[str]:
+        return self.blockchain.session_roster(session_id)
+
+    def session_attendance_status(self, session_id: str) -> list[dict[str, str]]:
+        return self.blockchain.session_attendance_status(session_id)
+
+    def attendee_session_status(self, attendee_id: str) -> dict[str, Any]:
+        return self.blockchain.attendee_session_status(attendee_id)
 
     def attendance_statistics(self) -> dict[str, Any]:
         return self.blockchain.attendance_statistics()
