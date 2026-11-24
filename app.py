@@ -28,6 +28,19 @@ def load_saved_state(session_rosters: dict[str, list[str]]) -> tuple[Blockchain,
         print(f"Saved blockchain could not be loaded: {error}")
         print("Starting a new blockchain for this session.")
         return Blockchain(initial_difficulty=2, session_rosters=session_rosters), {}
+    history_path = DATA_DIR / "difficulty_history.json"
+    if history_path.exists():
+        try:
+            blockchain.difficulty_history = json.loads(history_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            print(f"Difficulty history could not be loaded: {error}")
+    next_difficulty_path = DATA_DIR / "next_difficulty.json"
+    if next_difficulty_path.exists():
+        try:
+            saved_difficulty = json.loads(next_difficulty_path.read_text(encoding="utf-8"))["next_difficulty"]
+            blockchain.next_difficulty = max(1, int(saved_difficulty))
+        except (OSError, KeyError, ValueError, json.JSONDecodeError) as error:
+            print(f"Next difficulty could not be loaded: {error}")
 
     attendees: dict[str, AttendeeActor] = {}
     for registration in blockchain.list_attendees():
@@ -48,7 +61,7 @@ def load_saved_state(session_rosters: dict[str, list[str]]) -> tuple[Blockchain,
     return blockchain, attendees
 
 
-// Main Menu
+# Main Menu
 def print_role_menu() -> None:
     print(
         """
@@ -60,7 +73,7 @@ def print_role_menu() -> None:
     )
 
 
-// Attendee Menu
+# Attendee Menu
 def print_attendee_menu() -> None:
     print(
         """
@@ -73,7 +86,7 @@ def print_attendee_menu() -> None:
     )
 
 
-// Conference Organizer Menu
+# Conference Organizer Menu
 def print_conference_menu() -> None:
     print(
         """
@@ -92,6 +105,7 @@ def print_conference_menu() -> None:
 12. View blockchain blocks
 13. Demonstrate tamper detection
 14. View difficulty history
+15. View attendee public key
 0. Back to role selection
 """
     )
@@ -125,6 +139,7 @@ def mine_transactions(miner: MinerActor) -> None:
     print(f"Block {block.index} mined successfully.")
     print(f"Hash: {block.hash}")
     print(f"Nonce: {block.nonce}; difficulty: {block.difficulty}")
+    print(f"Transactions submitted: {report.get('submitted_transactions', pending_count)}")
     print(f"Accepted transactions: {report.get('accepted_transactions', 0)}")
     print(f"Rejected transactions: {len(report.get('rejected_transactions', []))}")
     for rejected in report.get("rejected_transactions", []):
@@ -135,6 +150,8 @@ def mine_transactions(miner: MinerActor) -> None:
     blockchain.save(DATA_DIR / "blockchain.json")
     blockchain.save_attendees(DATA_DIR / "attendees.json")
     blockchain.save_session_status(DATA_DIR / "session_status.json")
+    blockchain.save_difficulty_history(DATA_DIR / "difficulty_history.json")
+    blockchain.save_next_difficulty(DATA_DIR / "next_difficulty.json")
     print("Blockchain state saved to data/blockchain.json")
 
 
@@ -162,19 +179,50 @@ def run_difficulty_demo(blockchain: Blockchain, miner: MinerActor) -> None:
     print(f"Difficulty {adjustment['direction']}: {adjustment['old']} -> {adjustment['new']}")
     print(f"Next block difficulty: {blockchain.next_difficulty}")
     blockchain.save(DATA_DIR / "blockchain.json")
+    blockchain.save_difficulty_history(DATA_DIR / "difficulty_history.json")
+    blockchain.save_next_difficulty(DATA_DIR / "next_difficulty.json")
+
+
+def transaction_label(transaction: dict[str, object]) -> str:
+    transaction_type = transaction.get("type")
+    if transaction_type == "registration":
+        return f"[Registration] {transaction.get('attendee_id')} {transaction.get('name')}"
+    if transaction_type == "attendance":
+        return f"[Attendance] {transaction.get('attendee_id')} attended {transaction.get('session_id')}"
+    if transaction_type == "reward":
+        return f"[Reward] {transaction.get('miner_id')} +{transaction.get('amount')}"
+    return f"[{transaction_type}]"
 
 
 def view_blockchain(blockchain: Blockchain) -> None:
     print(f"Blockchain contains {len(blockchain.chain)} blocks.")
     for block in blockchain.chain:
-        transaction_types = [transaction.get("type", "unknown") for transaction in block.transactions]
-        print(
-            f"Block {block.index}: hash={block.hash[:16]}..., previous={block.previous_hash[:16]}..., "
-            f"difficulty={block.difficulty}, nonce={block.nonce}, transactions={transaction_types}"
-        )
+        title = "Genesis" if block.index == 0 else f"Block {block.index}"
+        print(f"\n{title}")
+        print(f"  hash: {block.hash[:16]}...")
+        print(f"  previous: {block.previous_hash[:16]}...")
+        print(f"  difficulty: {block.difficulty}; nonce: {block.nonce}")
+        for transaction in block.transactions:
+            print(f"  {transaction_label(transaction)}")
+        if block.index < len(blockchain.chain) - 1:
+            print("  |")
+            print("  v")
 
 
 def demonstrate_tamper_detection(blockchain: Blockchain) -> None:
+    attendance = next(
+        (transaction for block in blockchain.chain for transaction in block.transactions if transaction.get("type") == "attendance"),
+        None,
+    )
+    if attendance is not None:
+        print("Original Record")
+        print(f"  Session ID: {attendance['session_id']}")
+        print(f"  Verification: {'VALID' if blockchain.verify_attendance(attendance) else 'INVALID'}")
+        tampered = dict(attendance, session_id=f"{attendance['session_id']}-MODIFIED")
+        print("\nModify Session ID")
+        print(f"  Session ID: {tampered['session_id']}")
+        print(f"  Verification: {'VALID' if blockchain.verify_attendance(tampered) else 'INVALID'}")
+        print("  Original signature does not match the modified certificate.")
     target_block = next((block for block in blockchain.chain if block.transactions), None)
     if target_block is None:
         print("Tamper demonstration unavailable: no transaction block has been mined yet.")
@@ -182,7 +230,7 @@ def demonstrate_tamper_detection(blockchain: Blockchain) -> None:
     original_transaction = dict(target_block.transactions[0])
     target_block.transactions[0]["tampered"] = True
     valid_after_tampering, reason = blockchain.validate()
-    print(f"Changed Block {target_block.index} without recomputing its hash.")
+    print(f"\nChanged Block {target_block.index} without recomputing its hash.")
     print(f"Blockchain valid after tampering: {valid_after_tampering} ({reason})")
     target_block.transactions[0] = original_transaction
     restored_valid, restored_reason = blockchain.validate()
@@ -193,6 +241,7 @@ def show_difficulty_history(blockchain: Blockchain) -> None:
     if not blockchain.difficulty_history:
         print("No mining history yet.")
         return
+    print("Difficulty History")
     for entry in blockchain.difficulty_history:
         if "adjustment_at_block" in entry:
             print(
@@ -207,9 +256,21 @@ def show_difficulty_history(blockchain: Blockchain) -> None:
             )
 
 
-def attendee_check_in(blockchain: Blockchain, attendee_sessions: dict[str, AttendeeActor]) -> None:
+def choose_session(session_details: dict[str, dict[str, str]]) -> str:
+    print("Available Sessions")
+    session_ids = list(session_details)
+    for index, session_id in enumerate(session_ids, start=1):
+        details = session_details[session_id]
+        print(f"{index}. {session_id} - {details['name']} ({details['time']})")
+    selection = input("Choose session number or enter session ID: ").strip()
+    if selection.isdigit() and 1 <= int(selection) <= len(session_ids):
+        return session_ids[int(selection) - 1]
+    return selection
+
+
+def attendee_check_in(blockchain: Blockchain, attendee_sessions: dict[str, AttendeeActor], session_details: dict[str, dict[str, str]]) -> None:
     attendee_id = input("Enter attendee ID: ").strip()
-    session_id = input("Enter session ID: ").strip()
+    session_id = choose_session(session_details)
     attendee = attendee_sessions.get(attendee_id)
     if attendee is None:
         print("Check-in failed: attendee wallet is not loaded in this session.")
@@ -261,10 +322,25 @@ def organizer_queries(blockchain: Blockchain, organizer: OrganizerActor, choice:
         session_id = input("Enter session ID: ").strip()
         print("Attendees absent:", organizer.participants_not_in_session(session_id))
     elif choice == "9":
-        print("Attendance statistics:", organizer.attendance_statistics())
+        statistics = organizer.attendance_statistics()
+        print("Attendance statistics:")
+        print(f"  Total registrations: {statistics['total_registrations']}")
+        print(f"  Total attendance records: {statistics['total_attendance_records']}")
+        for session_id, session in statistics["per_session"].items():
+            print(
+                f"  Session {session_id}: Registered={session['registered']}, "
+                f"Attended={session['attended']}, Absent={session['absent']}, "
+                f"Attendance Rate={session['attendance_rate']:.2f}%"
+            )
+    elif choice == "15":
+        attendee_id = input("Enter attendee ID: ").strip()
+        public_key = organizer.get_public_key(attendee_id)
+        print(f"Public key for {attendee_id}:" if public_key else f"No registered public key found for {attendee_id}")
+        if public_key:
+            print(public_key)
 
 
-def attendee_menu(blockchain: Blockchain, attendee_sessions: dict[str, AttendeeActor]) -> None:
+def attendee_menu(blockchain: Blockchain, attendee_sessions: dict[str, AttendeeActor], session_details: dict[str, dict[str, str]]) -> None:
     while True:
         print_attendee_menu()
         choice = input("Attendee option: ").strip()
@@ -273,7 +349,7 @@ def attendee_menu(blockchain: Blockchain, attendee_sessions: dict[str, AttendeeA
         if choice == "1":
             register_attendee(blockchain, attendee_sessions)
         elif choice == "2":
-            attendee_check_in(blockchain, attendee_sessions)
+            attendee_check_in(blockchain, attendee_sessions, session_details)
         elif choice == "3":
             view_history(attendee_sessions)
         else:
@@ -293,7 +369,7 @@ def conference_menu(blockchain: Blockchain, miner: MinerActor, organizer: Organi
             print(f"Pending transactions: {len(pending)}")
             for transaction in pending:
                 print(transaction)
-        elif choice in {"3", "4", "5", "6", "7", "8", "9"}:
+        elif choice in {"3", "4", "5", "6", "7", "8", "9", "15"}:
             organizer_queries(blockchain, organizer, choice, session_details)
         elif choice == "10":
             valid, reason = miner.validate_chain()
@@ -306,6 +382,8 @@ def conference_menu(blockchain: Blockchain, miner: MinerActor, organizer: Organi
             demonstrate_tamper_detection(blockchain)
         elif choice == "14":
             show_difficulty_history(blockchain)
+        elif choice == "15":
+            organizer_queries(blockchain, organizer, choice, session_details)
         else:
             print("Invalid option. Please choose a number from the menu.")
 
@@ -323,7 +401,7 @@ def main() -> None:
             print("Goodbye.")
             return
         if role == "1":
-            attendee_menu(blockchain, attendee_sessions)
+            attendee_menu(blockchain, attendee_sessions, session_details)
         elif role == "2":
             conference_menu(blockchain, miner, organizer, session_details)
         else:

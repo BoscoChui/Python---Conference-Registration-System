@@ -78,12 +78,6 @@ class Wallet:
             raise ValueError(f"No private key for {attendee_id}")
         return rsa.sign(payload.encode("utf-8"), private_key, "SHA-256").hex()
 
-    def save(self, path: str | Path) -> None:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        contents = {attendee_id: key.save_pkcs1().decode("ascii") for attendee_id, key in self._private_keys.items()}
-        path.write_text(json.dumps(contents, indent=2), encoding="utf-8")
-
     def save_attendee_wallet(self, attendee_id: str, directory: str | Path = "wallets") -> Path:
         """Persist one attendee's private key separately from blockchain data."""
         private_key = self._private_keys.get(attendee_id)
@@ -260,6 +254,7 @@ class Blockchain:
 
     def mine_pending_transactions(self, miner_id: str = "miner") -> Block:
         valid_transactions, rejected_transactions = self.validate_pending_transactions()
+        submitted_transactions = len(self.pending_transactions)
         reward_transaction = {"type": "reward", "miner_id": miner_id, "amount": self.miner_reward}
         block_transactions = [*valid_transactions, reward_transaction]
         block = Block(len(self.chain), utc_timestamp(), block_transactions, self.latest_block.hash, 0, self.next_difficulty)
@@ -272,6 +267,7 @@ class Blockchain:
         self.difficulty_history.append(mining_log)
         self.last_mining_report = {
             "block_index": block.index,
+            "submitted_transactions": submitted_transactions,
             "accepted_transactions": len(valid_transactions),
             "rejected_transactions": rejected_transactions,
             "mining_seconds": elapsed,
@@ -394,12 +390,40 @@ class Blockchain:
         status = {session_id: self.session_attendance_status(session_id) for session_id in self.session_rosters}
         path.write_text(json.dumps(status, indent=2), encoding="utf-8")
 
+    def save_difficulty_history(self, path: str | Path = "difficulty_history.json") -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.difficulty_history, indent=2), encoding="utf-8")
+
+    def save_next_difficulty(self, path: str | Path = "next_difficulty.json") -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"next_difficulty": self.next_difficulty}, indent=2), encoding="utf-8")
+
     def attendance_statistics(self) -> dict[str, Any]:
         records = self._attendance_records()
         sessions = {record["session_id"] for record in records}
         attendees = {record["attendee_id"] for record in records}
         registrations = sum(transaction.get("type") == "registration" for block in self.chain for transaction in block.transactions)
-        return {"total_registrations": registrations, "total_attendance_records": len(records), "unique_sessions": len(sessions), "unique_attendees": len(attendees)}
+        registered_ids = {
+            transaction["attendee_id"]
+            for block in self.chain
+            for transaction in block.transactions
+            if transaction.get("type") == "registration"
+        }
+        per_session = {}
+        for session_id in self.session_rosters:
+            session_attendees = set(self.attendees_in_session(session_id))
+            registered_for_session = set(self.session_rosters[session_id]) & registered_ids
+            attended_count = len(session_attendees & registered_for_session)
+            registered_count = len(registered_for_session)
+            per_session[session_id] = {
+                "registered": registered_count,
+                "attended": attended_count,
+                "absent": registered_count - attended_count,
+                "attendance_rate": round(attended_count / registered_count * 100, 2) if registered_count else 0.0,
+            }
+        return {"total_registrations": registrations, "total_attendance_records": len(records), "unique_sessions": len(sessions), "unique_attendees": len(attendees), "per_session": per_session}
 
     def save(self, path: str | Path) -> None:
         path = Path(path)
@@ -426,8 +450,6 @@ class Blockchain:
 
 
 class AttendeeActor:
-    """Student-facing workflow: register, check in, and view own history."""
-
     def __init__(self, blockchain: Blockchain, wallet: Wallet | None = None, wallet_directory: str | Path = "wallets") -> None:
         self.blockchain = blockchain
         self.wallet = wallet or Wallet()
@@ -460,8 +482,6 @@ class AttendeeActor:
 
 
 class MinerActor:
-    """Miner/system workflow: inspect, verify, mine, adjust, and validate."""
-
     def __init__(self, blockchain: Blockchain, miner_id: str = "miner") -> None:
         self.blockchain = blockchain
         self.miner_id = miner_id
@@ -474,9 +494,6 @@ class MinerActor:
         invalid = sum(transaction.get("type") == "attendance" and not self.blockchain.verify_attendance(transaction) for transaction in self.blockchain.pending_transactions)
         return {"valid_attendance": valid, "invalid_attendance": invalid}
 
-    def pending_validation(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        return self.blockchain.validate_pending_transactions()
-
     def mine(self) -> Block:
         return self.blockchain.mine_pending_transactions(self.miner_id)
 
@@ -488,8 +505,6 @@ class MinerActor:
 
 
 class OrganizerActor:
-    """Organizer workflow: read registered identities and attendance records."""
-
     def __init__(self, blockchain: Blockchain) -> None:
         self.blockchain = blockchain
 
