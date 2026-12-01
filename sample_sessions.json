@@ -1,12 +1,17 @@
 {
-  "S101": {
+  "AI101": {
     "name": "Blockchain Fundamentals",
     "time": "09:00",
     "attendee_ids": ["A001", "A002"]
   },
-  "S102": {
+  "AI102": {
     "name": "Digital Payment Security",
-    "time": "14:00",
+    "time": "11:00",
     "attendee_ids": ["A002", "A003"]
+  },
+  "AI103": {
+    "name": "Smart Contracts",
+    "time": "14:00",
+    "attendee_ids": ["A001", "A003"]
   }
 }
